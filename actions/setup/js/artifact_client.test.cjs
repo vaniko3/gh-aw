@@ -221,6 +221,56 @@ describe("DefaultArtifactClient.downloadArtifact", () => {
     ).rejects.toThrow("missing redirect location");
   });
 
+  async function expectArchiveLimit(summary, message) {
+    const spawnSyncSpy = vi.spyOn(childProcess, "spawnSync").mockImplementation((command, args) => {
+      if (args[0] === "-v") return { status: 0, stdout: "", stderr: "" };
+      if (args[0] === "-Z") return { status: 0, stdout: summary, stderr: "" };
+      throw new Error(`unexpected spawnSync call: ${command} ${args.join(" ")}`);
+    });
+    const mockFetch = vi
+      .fn()
+      .mockResolvedValueOnce(makeFetchResponse(302, "", { location: "https://storage.example.com/artifact.zip" }))
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        headers: new Headers({ "content-type": "application/zip" }),
+        body: new ReadableStream({
+          start(controller) {
+            controller.enqueue(new Uint8Array([1, 2, 3]));
+            controller.close();
+          },
+        }),
+      });
+    vi.stubGlobal("fetch", mockFetch);
+
+    const modulePath = req.resolve("./artifact_client.cjs");
+    const cachedModule = req.cache[modulePath];
+    delete req.cache[modulePath];
+    try {
+      const { DefaultArtifactClient: SpiedArtifactClient } = req("./artifact_client.cjs");
+      const client = new SpiedArtifactClient();
+      await expect(
+        client.downloadArtifact(1, {
+          path: tmpDir,
+          findBy: { token: "tok", repositoryOwner: "owner", repositoryName: "repo" },
+        })
+      ).rejects.toThrow(message);
+      expect(spawnSyncSpy.mock.calls.some(([, args]) => args.includes("-d"))).toBe(false);
+    } finally {
+      delete req.cache[modulePath];
+      if (cachedModule) req.cache[modulePath] = cachedModule;
+      spawnSyncSpy.mockRestore();
+    }
+  }
+
+  it("rejects zip archives with too many entries before extracting", async () => {
+    await expectArchiveLimit("10001 files, 100 bytes uncompressed, 90 bytes compressed:  10.0%", "too many entries");
+  });
+
+  it("rejects zip archives with too much uncompressed data before extracting", async () => {
+    await expectArchiveLimit("2 files, 2147483648 bytes uncompressed, 90 bytes compressed:  99.9%", "too large when uncompressed");
+  });
+
   it.each([
     ["redirect", 403, "artifact_redirect", 1],
     ["blob download", 403, "artifact_download", 1],
